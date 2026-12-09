@@ -84,6 +84,10 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     for (name, text) in [
         ("plain", "abcdefghijklmnopqrstuvwxyz012345".repeat(2048)),
         ("unicode", "hé界🦀".repeat(4096)),
+        (
+            "zero-width controls",
+            "ab\u{200b}cd\u{2060}ef\u{feff}".repeat(2048),
+        ),
         ("CJK with spaces", "界 ".repeat(8192)),
         (
             "ASCII over wide cells",
@@ -209,6 +213,31 @@ pub fn criterion_benchmark(c: &mut Criterion) {
             black_box(terminal.dump());
         });
     });
+
+    for (name, line) in [
+        (
+            "ascii",
+            "The quick brown fox jumps over the lazy dog. ".repeat(2),
+        ),
+        ("unicode", "hé界🦀 🐻‍❄️ ".repeat(9)),
+        ("long clusters", "👩🏿‍❤️‍💋‍👨🏻 ".repeat(30)),
+    ] {
+        let mut terminal = Terminal::new(120, 40).unwrap();
+        let input = format!("{line}\r\n").repeat(39) + &line;
+        terminal.feed(input.as_str());
+
+        c.bench_function(&format!("terminal: snapshot {name}"), |b| {
+            b.iter(|| {
+                black_box(
+                    terminal
+                        .screen()
+                        .visible_rows()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            })
+        });
+    }
 
     let mut terminal = Terminal::with_scrollback(80, 24, None).unwrap();
     terminal.feed(iter::repeat_n("line\r\n", 10_000));

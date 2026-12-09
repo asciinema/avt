@@ -12,6 +12,9 @@
 //! A [`Row`] is one physical terminal row. [`Screen::visible_rows`] and
 //! [`Screen::all_rows`] expose physical rows; [`Screen::text`] joins soft-wrapped
 //! rows into logical text lines. [`Screen::line_at`] returns a borrowed [`Line`].
+//! Standalone zero-width scalars attach to the previous visible cell without
+//! advancing the cursor, or are discarded when there is no accessible previous
+//! cell. A cell can therefore contain text spanning multiple grapheme clusters.
 //!
 //! Stateful observers should be reused across calls when collecting
 //! dirty rows, transcripts, or shell integration events. Feed boundaries
@@ -884,6 +887,350 @@ mod tests {
     fn dump_initial() {
         let original = Terminal::new(10, 4).unwrap();
         let mut restored = Terminal::new(10, 4).unwrap();
+        restored.feed(original.dump());
+        assert_dump_equivalent(&original, &restored);
+    }
+
+    #[test]
+    fn zwj_emoji_is_stored_in_one_two_column_cell() {
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        terminal.feed("🐻‍❄️x");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.text().trim_end(), "🐻‍❄️x");
+        assert_eq!(row.cells()[0].contents(), "🐻‍❄️");
+        assert_eq!(row.cells()[0].width(), 2);
+        assert_eq!(row.cells()[1].width(), 0);
+        assert_eq!(terminal.cursor().position(), Some((3, 0)));
+    }
+
+    fn assert_heart_emoji(split: bool) {
+        let mut terminal = Terminal::new(8, 2).unwrap();
+        if split {
+            for ch in "❤️|".chars() {
+                terminal.feed(ch);
+            }
+        } else {
+            terminal.feed("❤️|");
+        }
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "❤️");
+        assert_eq!(row.cells()[0].width(), 2);
+        assert_eq!(row.cells()[1].width(), 0);
+        assert_eq!(row.cells()[2].contents(), "|");
+        assert_eq!(terminal.cursor().position(), Some((3, 0)));
+        let mut replayed = Terminal::new(8, 2).unwrap();
+        replayed.feed(terminal.dump());
+        assert_dump_equivalent(&terminal, &replayed);
+    }
+
+    #[test]
+    fn heart_emoji_in_one_feed() {
+        assert_heart_emoji(false);
+    }
+
+    #[test]
+    fn heart_emoji_across_character_feeds() {
+        assert_heart_emoji(true);
+    }
+
+    #[test]
+    fn heart_emoji_expands_at_right_edge() {
+        for split in [false, true] {
+            let mut terminal = Terminal::new(4, 2).unwrap();
+            let input = "abc❤️|";
+            if split {
+                for ch in input.chars() {
+                    terminal.feed(ch);
+                }
+            } else {
+                terminal.feed(input);
+            }
+            assert_eq!(terminal.screen().row(0).unwrap().text(), "abc ");
+            let row = terminal.screen().row(1).unwrap();
+            assert_eq!(row.cells()[0].contents(), "❤️");
+            assert_eq!(row.cells()[0].width(), 2);
+            assert_eq!(row.cells()[1].width(), 0);
+            assert_eq!(row.cells()[2].contents(), "|");
+        }
+    }
+
+    #[test]
+    fn heart_emoji_expansion_in_insert_mode_preserves_following_text() {
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        terminal.feed("abcd\r\x1b[4h❤️");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "❤️");
+        assert_eq!(row.cells()[0].width(), 2);
+        assert_eq!(row.cells()[2].contents(), "a");
+        assert_eq!(row.text().trim_end(), "❤️abcd");
+    }
+
+    #[test]
+    fn heart_emoji_expands_at_right_edge_without_autowrap() {
+        for split in [false, true] {
+            let mut terminal = Terminal::new(4, 2).unwrap();
+            terminal.feed("\x1b[?7l");
+            if split {
+                for ch in "abc❤️".chars() {
+                    terminal.feed(ch);
+                }
+            } else {
+                terminal.feed("abc❤️");
+            }
+            let row = terminal.screen().row(0).unwrap();
+            assert_eq!(row.cells()[2].contents(), "❤️");
+            assert_eq!(row.cells()[2].width(), 2);
+            assert_eq!(row.cells()[3].width(), 0);
+            assert_eq!(terminal.cursor().position(), Some((3, 0)));
+        }
+    }
+
+    fn assert_long_emoji_round_trips(split: bool) {
+        let emoji = "👩🏿‍❤️‍💋‍👨🏻";
+        assert_eq!(emoji.len(), 35);
+        let input = format!("{emoji}|");
+        let mut original = Terminal::new(12, 2).unwrap();
+
+        if split {
+            for scalar in input.chars() {
+                original.feed(scalar);
+            }
+        } else {
+            original.feed(input.as_str());
+        }
+
+        let mut replayed = Terminal::new(12, 2).unwrap();
+        replayed.feed(original.dump());
+
+        for terminal in [&original, &replayed] {
+            let row = terminal.screen().row(0).unwrap();
+            assert_eq!(row.cells()[0].width(), 2);
+            assert_eq!(row.cells()[1].width(), 0);
+            assert_eq!(row.cells()[2].contents(), "|");
+            assert_eq!(row.cells()[0].contents(), emoji);
+            assert_eq!(row.text().trim_end(), input.as_str());
+        }
+    }
+
+    #[test]
+    fn long_emoji_round_trips_in_one_feed() {
+        assert_long_emoji_round_trips(false);
+    }
+
+    #[test]
+    fn long_emoji_round_trips_across_scalar_feeds() {
+        assert_long_emoji_round_trips(true);
+    }
+
+    #[test]
+    fn snapshot_keeps_mixed_inline_and_long_clusters_after_overwrite() {
+        let emoji = "👩🏿‍❤️‍💋‍👨🏻";
+        let mut terminal = Terminal::new(12, 2).unwrap();
+        terminal.feed(format!("a{emoji}z"));
+        let snapshot = terminal.screen().row(0).unwrap().clone();
+        terminal.feed("\r\x1b[2K");
+        drop(terminal);
+        assert_eq!(snapshot.text().trim_end(), format!("a{emoji}z"));
+        let copy = snapshot.clone();
+        drop(snapshot);
+        assert_eq!(copy.text().trim_end(), format!("a{emoji}z"));
+    }
+
+    #[test]
+    fn feed_and_char_feed_form_the_same_grapheme_clusters() {
+        let cluster = "🐻‍❄️";
+        let mut via_str = Terminal::new(8, 1).unwrap();
+        let mut via_chars = Terminal::new(8, 1).unwrap();
+        via_str.feed(cluster);
+        for ch in cluster.chars() {
+            via_chars.feed(ch);
+        }
+        assert_eq!(
+            via_chars.screen().row(0).unwrap().cells()[0].contents(),
+            cluster
+        );
+        via_str.engine.assert_dump_equivalent(&via_chars.engine);
+    }
+
+    #[test]
+    fn combining_mark_spans_feed_calls() {
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        terminal.feed("e");
+        terminal.feed("\u{0301}");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "e\u{0301}");
+        assert_eq!(terminal.cursor().position(), Some((1, 0)));
+    }
+
+    #[test]
+    fn standalone_zero_width_controls_preserve_columns_and_replay() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            for split in [false, true] {
+                let mut terminal = Terminal::new(8, 2).unwrap();
+                let input = format!("A{control}B");
+                if split {
+                    for ch in input.chars() {
+                        terminal.feed(ch);
+                    }
+                } else {
+                    terminal.feed(input.as_str());
+                }
+
+                let row = terminal.screen().row(0).unwrap();
+                assert_eq!(row.cells()[0].contents(), format!("A{control}"));
+                assert_eq!(row.cells()[0].width(), 1);
+                assert_eq!(row.cells()[1].contents(), "B");
+                assert_eq!(row.text().trim_end(), input);
+                assert_eq!(terminal.cursor().position(), Some((2, 0)));
+
+                let snapshot = row.clone();
+                let mut replayed = Terminal::new(8, 2).unwrap();
+                replayed.feed(terminal.dump());
+                assert_dump_equivalent(&terminal, &replayed);
+                drop(terminal);
+                assert_eq!(snapshot.text().trim_end(), input);
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_zero_width_controls_at_start_and_pending_wrap() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            for split in [false, true] {
+                let input = format!("{control}1234{control}X");
+                let mut terminal = Terminal::new(4, 2).unwrap();
+                if split {
+                    for ch in input.chars() {
+                        terminal.feed(ch);
+                    }
+                } else {
+                    terminal.feed(input.as_str());
+                }
+                let first = terminal.screen().row(0).unwrap();
+                assert_eq!(first.text(), format!("1234{control}"));
+                assert!(first.wraps_to_next());
+                assert_eq!(terminal.screen().row(1).unwrap().cells()[0].contents(), "X");
+                assert_eq!(terminal.cursor().position(), Some((1, 1)));
+                let mut replayed = Terminal::new(4, 2).unwrap();
+                replayed.feed(terminal.dump());
+                assert_dump_equivalent(&terminal, &replayed);
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_zero_width_controls_between_wide_graphemes() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            for split in [false, true] {
+                let input = format!("🍎{control}👩‍👧B");
+                let mut terminal = Terminal::new(8, 2).unwrap();
+                if split {
+                    for ch in input.chars() {
+                        terminal.feed(ch);
+                    }
+                } else {
+                    terminal.feed(input.as_str());
+                }
+                let row = terminal.screen().row(0).unwrap();
+                assert_eq!(row.cells()[0].contents(), format!("🍎{control}"));
+                assert_eq!(row.cells()[0].width(), 2);
+                assert_eq!(row.cells()[1].width(), 0);
+                assert_eq!(row.cells()[2].contents(), "👩‍👧");
+                assert_eq!(row.cells()[2].width(), 2);
+                assert_eq!(row.cells()[4].contents(), "B");
+                assert_eq!(terminal.cursor().position(), Some((5, 0)));
+                let mut replayed = Terminal::new(8, 2).unwrap();
+                replayed.feed(terminal.dump());
+                assert_dump_equivalent(&terminal, &replayed);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_width_control_uses_previous_cell_after_cursor_movement() {
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        terminal.feed("ABC\x1b[2G\u{200b}X");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "A\u{200b}");
+        assert_eq!(row.cells()[1].contents(), "X");
+        assert_eq!(row.cells()[2].contents(), "C");
+    }
+
+    #[test]
+    fn zero_width_controls_use_the_soft_wrapped_preceding_row() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            let mut terminal = Terminal::new(4, 2).unwrap();
+            let mut dirty = DirtyRows::new();
+            terminal.feed_with("abcdX\r", &mut dirty);
+            let rows = terminal.feed_with(control, &mut dirty);
+            assert_eq!(rows, [0]);
+            assert_eq!(
+                terminal.screen().row(0).unwrap().cells()[3].contents(),
+                format!("d{control}")
+            );
+            assert_eq!(terminal.screen().row(1).unwrap().cells()[0].contents(), "X");
+            assert_eq!(terminal.cursor().position(), Some((0, 1)));
+            let mut replayed = Terminal::new(4, 2).unwrap();
+            replayed.feed(terminal.dump());
+            assert_dump_equivalent(&terminal, &replayed);
+        }
+    }
+
+    #[test]
+    fn zero_width_controls_keep_previous_style_across_sgr() {
+        let mut terminal = Terminal::new(4, 1).unwrap();
+        terminal.feed("A\x1b[31m\u{200b}B");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "A\u{200b}");
+        assert_eq!(row.cells()[0].pen().foreground(), None);
+        assert_ne!(row.cells()[1].pen().foreground(), None);
+    }
+
+    #[test]
+    fn zero_width_controls_at_right_edge_without_autowrap() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            let mut terminal = Terminal::new(4, 1).unwrap();
+            terminal.feed(format!("\x1b[?7labcd{control}"));
+            let row = terminal.screen().row(0).unwrap();
+            assert_eq!(row.cells()[3].contents(), format!("d{control}"));
+            assert_eq!(terminal.cursor().position(), Some((3, 0)));
+        }
+    }
+
+    #[test]
+    fn dump_preserves_grapheme_clusters() {
+        let mut original = Terminal::new(8, 1).unwrap();
+        let mut restored = Terminal::new(8, 1).unwrap();
+        original.feed("🐻‍❄️x");
+        restored.feed(original.dump());
+        assert_dump_equivalent(&original, &restored);
+    }
+
+    #[test]
+    fn dump_does_not_attach_combining_mark_across_wrap() {
+        let mut original = Terminal::new(10, 5).unwrap();
+        let mut restored = Terminal::new(10, 5).unwrap();
+        original.feed("⺀\x1b[5b\r\u{2de0}");
+        restored.feed(original.dump());
+        assert_dump_equivalent(&original, &restored);
+    }
+
+    #[test]
+    fn dump_plain_ascii_keeps_letters_contiguous() {
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        terminal.feed("hello");
+        assert!(
+            terminal.dump().contains("hello"),
+            "dump inserted SGR between same-pen ASCII cells: {:?}",
+            terminal.dump()
+        );
+    }
+
+    #[test]
+    fn controls_keep_a_combining_only_cell_separate() {
+        let mut original = Terminal::new(8, 1).unwrap();
+        let mut restored = Terminal::new(8, 1).unwrap();
+        original.feed(" \x1b[50m\u{f71}");
         restored.feed(original.dump());
         assert_dump_equivalent(&original, &restored);
     }

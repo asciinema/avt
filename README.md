@@ -92,7 +92,46 @@ fn main() -> Result<(), avt::InvalidSize> {
 
 Keep observers across calls and pass them through every mutation, including
 resizes. `DirtyRows` reports a full repaint on its first call; cursor-only changes
-must be tracked separately. Observers compose as tuples:
+must be tracked separately.
+
+For graphical rendering, `Row::cells()` exposes one entry per terminal column.
+Use the index as the column position and skip cells whose `width()` is zero:
+they are the trailing columns of wide graphemes. Pass each remaining cell's
+complete `contents()` to a text shaper, together with its width and `pen()`;
+`char()` returns only the first Unicode scalar, which is not sufficient for
+combining marks or emoji sequences.
+
+Standalone zero-width characters do not consume columns: they are attached to
+the previous cell, including across a soft wrap within the visible screen. If
+there is no accessible previous cell (including at the first visible column
+when its predecessor is only in scrollback), they are discarded. A cell's
+contents can therefore contain more than one grapheme cluster; text extraction,
+snapshots and dump/replay retain attached characters. These characters do not
+change the terminal's column-based wrapping into word wrapping.
+
+```rust
+use avt::Terminal;
+
+fn main() -> Result<(), avt::InvalidSize> {
+    let mut terminal = Terminal::new(8, 1)?;
+    terminal.feed("🐻‍❄️x");
+    let row = terminal.screen().row(0).unwrap();
+    for (column, cell) in row.cells().iter().enumerate() {
+        if cell.width() > 0 {
+            // Draw cell.contents() at column, using cell.width() and cell.pen().
+            println!("{column}: {}", cell.contents());
+        }
+    }
+
+    Ok(())
+}
+```
+
+To keep a frame after the terminal changes or is dropped, clone the visible
+rows with `terminal.screen().visible_rows().cloned().collect::<Vec<_>>()`.
+`Cell` is `Clone`, not `Copy`; long graphemes are retained in snapshots too.
+
+Observers compose as tuples:
 
 ```rust
 use avt::observer::{DirtyRows, Transcript};

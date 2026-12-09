@@ -202,7 +202,7 @@ mod tests {
             }
 
             assert_eq!(pos(&terminal, &retained), Some((0, 1)));
-            let cell = terminal.screen().row(0).unwrap().cells()[width - 1];
+            let cell = &terminal.screen().row(0).unwrap().cells()[width - 1];
             assert_eq!(cell.char(), ' ');
             assert_eq!(cell.width(), 1);
             assert_eq!(cell.pen().background(), Some(crate::Color::Indexed(1)));

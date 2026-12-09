@@ -6,11 +6,24 @@ Each section describes changes from the preceding version. If you skip versions,
 read the relevant sections oldest-first. Examples use the API of their section.
 This guide includes Git-tagged versions as well as crates.io releases.
 
-[0.21](#021) · [0.20](#020) · [0.19](#019) · [0.18](#018) ·
+[Unreleased](#unreleased) · [0.21](#021) · [0.20](#020) · [0.19](#019) · [0.18](#018) ·
 [0.17](#017) · [0.16](#016) ·
 [0.15](#015) · [0.14](#014) · [0.13](#013) · [0.12](#012) ·
 [0.11](#011) · [0.10](#010) · [0.9](#09) · [0.8](#08) ·
 [0.7](#07) · [0.6](#06) · [0.5](#05) · [0.1–0.4](#0104-legacy-vt)
+
+## Unreleased
+
+- `Cell` is no longer `Copy`; borrow cells or use `clone()` when an owned
+  snapshot is needed. Replace iterator `.copied()` calls with `.cloned()`.
+  Renderers should use `Cell::contents()` for the full grapheme cluster, since
+  `Cell::char()` returns only its first scalar. Skip cells with `width() == 0`,
+  which are the trailing columns of wide clusters.
+- Standalone zero-width characters are attached to the preceding visible cell
+  without advancing the cursor, or discarded if that cell is inaccessible,
+  including when it exists only in scrollback. A cell's `contents()` may
+  therefore include more than one grapheme cluster. Screen text, snapshots and
+  dump/replay preserve attached characters; this does not add word wrapping.
 
 ## 0.21
 
