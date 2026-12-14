@@ -30,6 +30,7 @@ pub(crate) struct Engine {
     alternate_buffer: Buffer,
     active: ScreenKind,
     scrollback_limit: Option<usize>,
+    cell_size: Option<(usize, usize)>,
     cursor: Cursor,
     // Live primary position while alternate is active, separate from DECSC state.
     primary_cursor: (usize, usize),
@@ -151,6 +152,11 @@ pub struct Screen<'a> {
 }
 
 impl<'a> Screen<'a> {
+    /// Sixel images anchored to visible cells, in paint order.
+    pub fn images(self) -> &'a [crate::Image] {
+        self.buffer.images()
+    }
+
     /// Visible physical rows, from top to bottom.
     pub fn visible_rows(self) -> impl ExactSizeIterator<Item = &'a Row> {
         self.buffer.visible_rows()
@@ -221,6 +227,7 @@ impl Engine {
             alternate_buffer,
             active: ScreenKind::Primary,
             scrollback_limit,
+            cell_size: None,
             tabs: Tabs::new(cols),
             cursor: Cursor::default(),
             primary_cursor: (0, 0),
@@ -347,6 +354,7 @@ impl Engine {
 
             Decrc => self.decrc(),
 
+            Sixel(ref data) => self.sixel(data, observer),
             Decrsps(ref presentation) => self.decrsps(presentation),
 
             Decrst(ref modes) => self.decrst(modes, observer),
@@ -679,8 +687,24 @@ impl Engine {
     }
 
     fn hard_reset(&mut self, observer: &mut impl Effects) {
+        let cell_size = self.cell_size;
         *self = Self::new(self.size(), self.scrollback_limit);
+        self.cell_size = cell_size;
         observer.dirty(0..self.rows);
+    }
+
+    pub fn set_cell_size(&mut self, width: usize, height: usize) {
+        self.cell_size = (width > 0 && height > 0).then_some((width, height));
+    }
+
+    fn sixel(&mut self, data: &str, observer: &mut impl Effects) {
+        if let Some(sixel) = crate::sixel::decode(data) {
+            let col = self.cursor.col.min(self.cols - 1);
+            let row = self.cursor.row;
+            let image = crate::Image::from_sixel(col, row, sixel, self.cell_size);
+            self.active_buffer_mut().add_image(image);
+            observer.dirty(row..self.rows);
+        }
     }
 
     pub fn active_screen(&self) -> Screen<'_> {
