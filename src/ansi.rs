@@ -89,6 +89,8 @@ pub enum Function<'a> {
     Decrc,
     /// DEC Restore Presentation State; see [`CursorPresentation`].
     Decrsps(CursorPresentation),
+    /// A Sixel DCS payload, without its introducer or terminator.
+    Sixel(String),
     /// DEC Reset Mode.
     Decrst(DecModes),
     /// DEC Save Cursor.
@@ -184,6 +186,7 @@ impl Function<'_> {
             Self::Dch(n) => Function::Dch(n),
             Self::Decaln => Function::Decaln,
             Self::Decrc => Function::Decrc,
+            Self::Sixel(data) => Function::Sixel(data),
             Self::Decrsps(presentation) => Function::Decrsps(presentation),
             Self::Decrst(modes) => Function::Decrst(modes),
             Self::Decsc => Function::Decsc,
@@ -790,6 +793,13 @@ impl Parser {
     ) -> Option<Function<'static>> {
         use ParserState::*;
 
+        if self.state == Escape {
+            if let Some(function) = self.dcs.finish_sixel_escape(input) {
+                self.state = Ground;
+                return Some(function);
+            }
+        }
+
         // DCS framing is independent of the selected command's payload syntax.
         if self.state == DcsPassthrough {
             match input {
@@ -1327,6 +1337,7 @@ impl Parser {
             Ground => {}
 
             Escape => {
+                self.dcs.dump_pending_sixel(&mut seq);
                 seq.push('\u{1b}');
             }
 
@@ -1503,6 +1514,11 @@ fn encode_function(seq: &mut String, fun: &Function<'_>) {
         Decaln => push_esc(seq, Some('#'), '8'),
         Decrc => push_esc(seq, None, '8'),
 
+        Sixel(data) => {
+            seq.push_str("\u{90}q");
+            seq.push_str(data);
+            seq.push('\u{9c}');
+        }
         Decrsps(presentation) => {
             let flags = char::from(
                 0x40 | u8::from(presentation.origin_mode)
@@ -3309,8 +3325,8 @@ mod tests {
             (
                 "\x1bP",
                 ParserState::DcsEntry,
-                "qignored\x1b\\X",
-                vec![print('X')],
+                "q~\x1b\\X",
+                vec![Sixel("~".into()), print('X')],
             ),
             (
                 "\x1bP ",
@@ -3321,8 +3337,8 @@ mod tests {
             (
                 "\x1bP1;2",
                 ParserState::DcsParam,
-                "qignored\x1b\\X",
-                vec![print('X')],
+                "q~\x1b\\X",
+                vec![Sixel("~".into()), print('X')],
             ),
             (
                 "\x1bPz",

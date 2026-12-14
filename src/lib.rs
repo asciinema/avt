@@ -54,6 +54,7 @@ pub mod observer;
 pub mod operation;
 mod pen;
 mod row;
+mod sixel;
 mod tabs;
 
 pub use anchor::Anchor;
@@ -68,6 +69,7 @@ pub use observer::{Observation, Observer};
 pub use operation::{IntoOperations, Operation};
 pub use pen::Pen;
 pub use row::Row;
+pub use sixel::{Image, Rgba};
 
 use alloc::string::String;
 
@@ -288,6 +290,17 @@ impl Terminal {
         self.engine.primary_screen()
     }
 
+    /// Sets the pixel dimensions used to track occlusion for future images.
+    /// A zero dimension disables occlusion tracking for new images.
+    pub fn set_cell_size(&mut self, width: usize, height: usize) {
+        self.engine.set_cell_size(width, height);
+    }
+
+    /// Sixel images placed on the active screen, in paint order.
+    pub fn images(&self) -> &[Image] {
+        self.screen().images()
+    }
+
     pub fn cursor(&self) -> Cursor {
         self.engine.cursor()
     }
@@ -300,8 +313,7 @@ impl Terminal {
     /// Escape-sequence initialization for a fresh avt terminal of the same size,
     /// including visible buffers, cursor state, modes, and unfinished parsing.
     /// Uses DECRSPS cursor-information restoration, including pending wrap.
-    /// Retained scrollback and observer/anchor state are omitted; this is not a
-    /// full-state snapshot.
+    /// Retained scrollback, placed images, and observer/anchor state are omitted.
     pub fn dump(&self) -> String {
         let mut dump = ansi::encode(&self.engine.dump());
         dump.push_str(&self.parser.dump());
