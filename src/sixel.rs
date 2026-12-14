@@ -555,6 +555,36 @@ mod tests {
     }
 
     #[test]
+    fn repainting_at_the_same_anchor_replaces_pixels_and_occlusion() {
+        let mut terminal = Terminal::new(4, 3).unwrap();
+        terminal.set_cell_size(1, 6);
+        terminal.feed([RED_SIXEL, "X"]);
+        assert!(terminal.images()[0].is_occluded(0, 0));
+
+        terminal.feed("\r\x1bPq#0;2;0;0;100@\x1b\\");
+        let [image] = terminal.images() else {
+            panic!("expected exactly one image after repaint");
+        };
+        assert_eq!((image.col, image.row), (0, 0));
+        assert_eq!(image.pixels()[0], opaque(0, 0, 255));
+        assert_eq!(image.pixels()[1].a, 0);
+        assert!(!image.is_occluded(0, 0));
+    }
+
+    #[test]
+    fn scroll_controls_dirty_rows_with_only_graphics() {
+        let mut terminal = Terminal::new(4, 3).unwrap();
+        let mut dirty = DirtyRows::new();
+        terminal.feed(["\x1b[2;1H", RED_SIXEL]);
+        terminal.feed_with("", &mut dirty);
+
+        assert_eq!(terminal.feed_with("\x1b[T", &mut dirty), [0, 1, 2]);
+        assert_eq!(terminal.images()[0].row, 2);
+        assert_eq!(terminal.feed_with("\x1b[S", &mut dirty), [0, 1, 2]);
+        assert_eq!(terminal.images()[0].row, 1);
+    }
+
+    #[test]
     fn reset_and_resize_remove_images() {
         let mut terminal = Terminal::new(10, 3).unwrap();
         terminal.set_cell_size(1, 6);

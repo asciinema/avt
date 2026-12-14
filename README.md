@@ -117,6 +117,43 @@ avt is still pre-1.0. The API is settling, but breaking changes remain
 possible. See the [migration guide](MIGRATING.md) if you're migrating from an
 earlier version.
 
+### Sixel graphics
+
+Sixel sequences add raster images to the screen at the cursor. A renderer can
+read the active screen's images in paint order through `Terminal::images()`
+or query a particular screen through `Screen::images()`.
+
+Set the renderer's cell dimensions before feeding Sixel data so the terminal
+can track which image cells later text or erases cover:
+
+```rust
+use avt::Terminal;
+
+fn main() -> Result<(), avt::InvalidSize> {
+    let mut terminal = Terminal::new(80, 24)?;
+    terminal.set_cell_size(8, 16);
+    terminal.feed("\x1bPq#0;2;100;0;0@\x1b\\");
+
+    let image = &terminal.images()[0];
+    assert_eq!((image.col, image.row), (0, 0));
+    assert_eq!((image.width(), image.height()), (1, 6));
+    assert_eq!(image.pixels()[0].a, 255);
+    assert_eq!(image.pixels()[1].a, 0);
+    Ok(())
+}
+```
+
+Use the zero-based cell anchor to position each image over the text grid. Clip
+to the viewport, alpha-composite the row-major RGBA pixels, and skip footprint
+cells marked by `Image::is_occluded()`. Without a cell size, images still
+expose their anchor and pixels, and their occlusion mask is empty. Image
+placement reports repaint rows through `DirtyRows`.
+
+Images belong to their screen and scroll with their anchor. An image is
+dropped when its anchor scrolls out of the scroll region. A full-screen
+erase, terminal resize, or reset clears the affected images.
+`Terminal::dump()` omits placed images.
+
 ### Examples
 
 Run an example with `cargo run --example NAME`:
