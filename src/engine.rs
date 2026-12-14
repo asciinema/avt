@@ -18,6 +18,7 @@ use core::ops::Range;
 pub(crate) trait Effects {
     fn dirty(&mut self, rows: Range<usize>);
     fn resized(&mut self, cols: usize, rows: usize);
+    fn reply(&mut self, _response: &str) {}
 }
 
 /// Terminal policy and live state. Chooses editing operations and reports their
@@ -152,7 +153,7 @@ pub struct Screen<'a> {
 }
 
 impl<'a> Screen<'a> {
-    /// Sixel images anchored to visible cells, in paint order.
+    /// Graphics images anchored to visible cells, in paint order.
     pub fn images(self) -> &'a [crate::Image] {
         self.buffer.images()
     }
@@ -354,6 +355,7 @@ impl Engine {
 
             Decrc => self.decrc(),
 
+            KittyGraphics(ref data) => self.kitty_graphics(data, observer),
             Sixel(ref data) => self.sixel(data, observer),
             Decrsps(ref presentation) => self.decrsps(presentation),
 
@@ -695,6 +697,26 @@ impl Engine {
 
     pub fn set_cell_size(&mut self, width: usize, height: usize) {
         self.cell_size = (width > 0 && height > 0).then_some((width, height));
+    }
+
+    fn kitty_graphics(&mut self, data: &str, observer: &mut impl Effects) {
+        let anchor = (self.cursor.col.min(self.cols - 1), self.cursor.row);
+        let cell_size = self.cell_size;
+        let result = self
+            .active_buffer_mut()
+            .kitty_command(data, anchor, cell_size);
+
+        if let Some(response) = result.response {
+            observer.reply(&response);
+        }
+        if result.changed {
+            observer.dirty(0..self.rows);
+        }
+
+        if let Some((cols, rows)) = result.advance {
+            self.cursor.col = anchor.0.saturating_add(cols).min(self.cols - 1);
+            self.cursor.row = anchor.1.saturating_add(rows).min(self.rows - 1);
+        }
     }
 
     fn sixel(&mut self, data: &str, observer: &mut impl Effects) {

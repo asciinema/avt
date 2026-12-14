@@ -2,32 +2,17 @@
 //!
 //! Sixel images arrive in a DCS (Device Control String) of the form
 //! `ESC P <params> q <data> ST`. The parser strips the envelope and hands the
-//! terminal the payload. This module decodes that data into a tightly packed RGBA buffer ([`Sixel`]) and the
-//! terminal anchors it to a grid cell ([`Image`]).
+//! terminal the payload. This module decodes it into a row-major RGBA raster,
+//! which the terminal anchors to a grid cell.
 //!
 //! Each data character in `?`..=`~` encodes one column of six vertically
 //! stacked pixels (subtracting `0x3f` yields a six-bit value whose least
 //! significant bit is the topmost pixel). Bands of six pixels stack
 //! top-to-bottom, separated by the graphics-newline command `-`.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
-use crate::Rgb;
-
-/// One pixel with red, green, blue and alpha channels.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct Rgba {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub a: u8,
-}
-
-impl Rgba {
-    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self { r, g, b, a }
-    }
-}
+use crate::{Rgb, Rgba, graphics::Raster};
 
 const TRANSPARENT: Rgba = Rgba::new(0, 0, 0, 0);
 
@@ -40,125 +25,9 @@ const MAX_PIXELS: usize = 16_000_000;
 const MAX_DIMENSION: usize = 16_384;
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
-/// A decoded sixel image: a row-major, tightly packed RGBA pixel buffer.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Sixel {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: Vec<Rgba>,
-}
-
-/// A decoded sixel image anchored to a terminal cell. The pixel data is shared
-/// (`Arc`) so the image can scroll and move between buffers cheaply.
-///
-/// When the terminal knows its cell pixel size, the image also tracks its cell
-/// footprint (`cols` x `rows`) and which of those cells have been overwritten by
-/// later cell content (the [`occluded`](Image::is_occluded) mask). A real
-/// terminal paints sixel pixels once and lets subsequent text overwrite them;
-/// the mask lets a renderer reproduce that by skipping occluded cells.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Image {
-    /// Anchor cell column (top-left of the image), in view coordinates.
-    pub col: usize,
-    /// Anchor cell row, in view coordinates.
-    pub row: usize,
-    data: Arc<Sixel>,
-    cols: usize,
-    rows: usize,
-    occluded: Vec<bool>,
-}
-
-impl Image {
-    /// Create an image anchored at cell (`col`, `row`) from a row-major RGBA
-    /// buffer of `width * height` pixels. The cell footprint is unknown, so no
-    /// occlusion is tracked.
-    pub fn new(col: usize, row: usize, width: usize, height: usize, pixels: Vec<Rgba>) -> Self {
-        Image {
-            col,
-            row,
-            data: Arc::new(Sixel {
-                width,
-                height,
-                pixels,
-            }),
-            cols: 0,
-            rows: 0,
-            occluded: Vec::new(),
-        }
-    }
-
-    pub(crate) fn from_sixel(
-        col: usize,
-        row: usize,
-        sixel: Sixel,
-        cell_size: Option<(usize, usize)>,
-    ) -> Self {
-        let (cols, rows) = match cell_size {
-            Some((cw, ch)) if cw > 0 && ch > 0 => {
-                (sixel.width.div_ceil(cw), sixel.height.div_ceil(ch))
-            }
-            _ => (0, 0),
-        };
-
-        Image {
-            col,
-            row,
-            data: Arc::new(sixel),
-            cols,
-            rows,
-            occluded: vec![false; cols * rows],
-        }
-    }
-
-    /// Image width in pixels.
-    pub fn width(&self) -> usize {
-        self.data.width
-    }
-
-    /// Image height in pixels.
-    pub fn height(&self) -> usize {
-        self.data.height
-    }
-
-    /// The row-major RGBA pixel buffer (`width * height` pixels). Pixels never
-    /// written by the sixel stream are transparent.
-    pub fn pixels(&self) -> &[Rgba] {
-        &self.data.pixels
-    }
-
-    /// The image's cell footprint width, or `0` if the cell size is unknown.
-    pub fn cols(&self) -> usize {
-        self.cols
-    }
-
-    /// The image's cell footprint height, or `0` if the cell size is unknown.
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    /// Whether the footprint cell at offset (`dcol`, `drow`) from the anchor has
-    /// been overwritten by later cell content (and so should hide the image
-    /// there). Always `false` when the cell size is unknown.
-    pub fn is_occluded(&self, dcol: usize, drow: usize) -> bool {
-        dcol < self.cols && drow < self.rows && self.occluded[drow * self.cols + dcol]
-    }
-
-    /// Mark the footprint cell containing view position (`col`, `row`) occluded,
-    /// because cell content was drawn there after the image was placed.
-    pub(crate) fn occlude(&mut self, row: usize, cols: core::ops::Range<usize>) {
-        let Some(row) = row.checked_sub(self.row).filter(|&row| row < self.rows) else {
-            return;
-        };
-        let start = cols.start.saturating_sub(self.col).min(self.cols);
-        let end = cols.end.saturating_sub(self.col).min(self.cols);
-        let offset = row * self.cols;
-        self.occluded[offset + start..offset + end].fill(true);
-    }
-}
-
 /// Decode the data portion of a sixel DCS (everything after the `q` marker,
 /// excluding the string terminator). Returns `None` for an empty image.
-pub(crate) fn decode(data: &str) -> Option<Sixel> {
+pub(crate) fn decode(data: &str) -> Option<Raster> {
     if data.len() > MAX_PAYLOAD_BYTES {
         return None;
     }
@@ -331,7 +200,7 @@ impl Decoder {
         row[x] = Rgba::new(self.color.r, self.color.g, self.color.b, 255);
     }
 
-    fn into_sixel(self) -> Option<Sixel> {
+    fn into_sixel(self) -> Option<Raster> {
         let width = self.max_width.max(self.declared_width);
         let height = self.max_height.max(self.declared_height);
 
@@ -355,7 +224,7 @@ impl Decoder {
             }
         }
 
-        Some(Sixel {
+        Some(Raster {
             width,
             height,
             pixels,

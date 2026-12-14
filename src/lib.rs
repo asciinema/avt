@@ -48,7 +48,9 @@ mod cell;
 mod charset;
 mod color;
 mod engine;
+mod graphics;
 pub mod input;
+mod kitty;
 mod line;
 pub mod observer;
 pub mod operation;
@@ -63,13 +65,13 @@ pub use cell::Cell;
 pub use charset::Charset;
 pub use color::{Color, Rgb};
 pub use engine::{Cursor, Position, Screen, ScreenKind};
+pub use graphics::{Image, KittyPlacement, Rgba};
 pub use input::{AsInput, Input, IntoInputs};
 pub use line::Line;
 pub use observer::{Observation, Observer};
 pub use operation::{IntoOperations, Operation};
 pub use pen::Pen;
 pub use row::Row;
-pub use sixel::{Image, Rgba};
 
 use alloc::string::String;
 
@@ -296,7 +298,7 @@ impl Terminal {
         self.engine.set_cell_size(width, height);
     }
 
-    /// Sixel images placed on the active screen, in paint order.
+    /// Graphics images placed on the active screen, in paint order.
     pub fn images(&self) -> &[Image] {
         self.screen().images()
     }

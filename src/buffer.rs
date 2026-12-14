@@ -24,6 +24,7 @@ pub(crate) struct Buffer {
     // The first retained row continues the last evicted row's logical line.
     starts_with_continuation: bool,
     images: Vec<Image>,
+    kitty: crate::kitty::State,
 }
 
 pub(crate) enum EraseMode {
@@ -55,6 +56,7 @@ impl Buffer {
             scrollback_limit,
             starts_with_continuation: false,
             images: Vec::new(),
+            kitty: crate::kitty::State::default(),
         }
     }
 
@@ -64,8 +66,18 @@ impl Buffer {
 
     pub fn add_image(&mut self, image: Image) {
         self.images
-            .retain(|old| (old.col, old.row) != (image.col, image.row));
-        self.images.push(image);
+            .retain(|old| old.kitty().is_some() || (old.col, old.row) != (image.col, image.row));
+        image.insert_in_paint_order(&mut self.images);
+    }
+
+    pub fn kitty_command(
+        &mut self,
+        data: &str,
+        anchor: (usize, usize),
+        cell_size: Option<(usize, usize)>,
+    ) -> crate::kitty::Change {
+        self.kitty
+            .execute(data, &mut self.images, anchor, cell_size)
     }
 
     fn occlude_images(&mut self, row: usize, cols: Range<usize>) {
