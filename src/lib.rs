@@ -48,12 +48,15 @@ mod cell;
 mod charset;
 mod color;
 mod engine;
+mod graphics;
 pub mod input;
+mod kitty;
 mod line;
 pub mod observer;
 pub mod operation;
 mod pen;
 mod row;
+mod sixel;
 mod tabs;
 
 pub use anchor::Anchor;
@@ -62,6 +65,7 @@ pub use cell::Cell;
 pub use charset::Charset;
 pub use color::{Color, Rgb};
 pub use engine::{Cursor, Position, Screen, ScreenKind};
+pub use graphics::{Image, KittyPlacement, Rgba};
 pub use input::{AsInput, Input, IntoInputs};
 pub use line::Line;
 pub use observer::{Observation, Observer};
@@ -288,6 +292,17 @@ impl Terminal {
         self.engine.primary_screen()
     }
 
+    /// Sets the pixel dimensions used to track occlusion for future images.
+    /// A zero dimension disables occlusion tracking for new images.
+    pub fn set_cell_size(&mut self, width: usize, height: usize) {
+        self.engine.set_cell_size(width, height);
+    }
+
+    /// Graphics images placed on the active screen, in paint order.
+    pub fn images(&self) -> &[Image] {
+        self.screen().images()
+    }
+
     pub fn cursor(&self) -> Cursor {
         self.engine.cursor()
     }
@@ -300,8 +315,7 @@ impl Terminal {
     /// Escape-sequence initialization for a fresh avt terminal of the same size,
     /// including visible buffers, cursor state, modes, and unfinished parsing.
     /// Uses DECRSPS cursor-information restoration, including pending wrap.
-    /// Retained scrollback and observer/anchor state are omitted; this is not a
-    /// full-state snapshot.
+    /// Retained scrollback, placed images, and observer/anchor state are omitted.
     pub fn dump(&self) -> String {
         let mut dump = ansi::encode(&self.engine.dump());
         dump.push_str(&self.parser.dump());

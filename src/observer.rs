@@ -82,6 +82,10 @@ pub trait Observer {
     /// Notification granularity may depend on input fragmentation.
     fn dirty(&mut self, _rows: Range<usize>) {}
 
+    /// Bytes to send back to an application connected to the terminal.
+    /// The default observer discards responses, as needed for recording replay.
+    fn reply(&mut self, _response: &str) {}
+
     fn after(&mut self, _context: &mut Observation<'_>, _operation: &Operation<'_>) {}
 
     /// A primary row evicted by the scrollback limit, immediately after removal.
@@ -102,6 +106,10 @@ pub trait Observer {
 impl<O: Observer + ?Sized> crate::engine::Effects for O {
     fn dirty(&mut self, rows: Range<usize>) {
         Observer::dirty(self, rows);
+    }
+
+    fn reply(&mut self, response: &str) {
+        Observer::reply(self, response);
     }
 
     fn resized(&mut self, cols: usize, rows: usize) {
@@ -132,6 +140,10 @@ impl<O: Observer + ?Sized> Observer for &mut O {
 
     fn dirty(&mut self, rows: Range<usize>) {
         (**self).dirty(rows);
+    }
+
+    fn reply(&mut self, response: &str) {
+        (**self).reply(response);
     }
 
     fn after(&mut self, context: &mut Observation<'_>, operation: &Operation<'_>) {
@@ -168,6 +180,11 @@ impl<A: Observer, B: Observer> Observer for (A, B) {
     fn dirty(&mut self, rows: Range<usize>) {
         self.0.dirty(rows.clone());
         self.1.dirty(rows);
+    }
+
+    fn reply(&mut self, response: &str) {
+        self.0.reply(response);
+        self.1.reply(response);
     }
 
     fn after(&mut self, context: &mut Observation<'_>, operation: &Operation<'_>) {

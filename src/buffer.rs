@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ops::{Index, IndexMut, Range};
 
+use crate::Image;
 use crate::anchor::{Anchor, Mark};
 use crate::cell::Cell;
 use crate::line::Line;
@@ -22,6 +23,8 @@ pub(crate) struct Buffer {
     scrollback_limit: Option<usize>,
     // The first retained row continues the last evicted row's logical line.
     starts_with_continuation: bool,
+    images: Vec<Image>,
+    kitty: crate::kitty::State,
 }
 
 pub(crate) enum EraseMode {
@@ -52,6 +55,42 @@ impl Buffer {
             height,
             scrollback_limit,
             starts_with_continuation: false,
+            images: Vec::new(),
+            kitty: crate::kitty::State::default(),
+        }
+    }
+
+    pub fn images(&self) -> &[Image] {
+        &self.images
+    }
+
+    pub fn add_image(&mut self, image: Image) {
+        self.images
+            .retain(|old| old.kitty().is_some() || (old.col, old.row) != (image.col, image.row));
+        image.insert_in_paint_order(&mut self.images);
+    }
+
+    pub fn kitty_command(
+        &mut self,
+        data: &str,
+        anchor: (usize, usize),
+        cell_size: Option<(usize, usize)>,
+    ) -> crate::kitty::Change {
+        self.kitty
+            .execute(data, &mut self.images, anchor, cell_size)
+    }
+
+    fn occlude_images(&mut self, row: usize, cols: Range<usize>) {
+        for image in &mut self.images {
+            image.occlude(row, cols.clone());
+        }
+    }
+
+    fn occlude_image_rows(&mut self, rows: Range<usize>) {
+        if !self.images.is_empty() {
+            for row in rows {
+                self.occlude_images(row, 0..self.width);
+            }
         }
     }
 
@@ -77,7 +116,9 @@ impl Buffer {
         ch: char,
         pen: Pen,
     ) -> Option<usize> {
-        self[row_index].replace_char(col, ch, pen)
+        let width = self[row_index].replace_char(col, ch, pen)?;
+        self.occlude_images(row_index, col..col + width);
+        Some(width)
     }
 
     #[inline]
@@ -87,7 +128,9 @@ impl Buffer {
         text: &str,
         pen: Pen,
     ) -> usize {
-        self[row_index].replace_ascii_prefix(col, text, pen)
+        let width = self[row_index].replace_ascii_prefix(col, text, pen);
+        self.occlude_images(row_index, col..col + width);
+        width
     }
 
     pub fn insert_char(
@@ -96,7 +139,9 @@ impl Buffer {
         ch: char,
         pen: Pen,
     ) -> Option<usize> {
-        self[row_index].insert_char(col, ch, pen)
+        let width = self[row_index].insert_char(col, ch, pen)?;
+        self.occlude_images(row_index, col..col + width);
+        Some(width)
     }
 
     pub fn wrap_to_next_row(&mut self, row_index: usize) {
@@ -163,6 +208,7 @@ impl Buffer {
                 }
 
                 let end = col + n;
+                self.occlude_images(row_index, col..end);
                 let clear_wrap = end == self.width;
                 let row = &mut self[row_index];
                 row.clear(col..end, pen);
@@ -174,39 +220,48 @@ impl Buffer {
 
             FromCursorToEndOfView => {
                 let range = col..self.width;
+                self.occlude_images(row_index, range.clone());
                 let row = &mut self[row_index];
                 row.set_wraps_to_next(false);
                 row.clear(range, pen);
-                self.clear((row_index + 1)..self.height, pen);
+                let rows = (row_index + 1)..self.height;
+                self.occlude_image_rows(rows.clone());
+                self.clear(rows, pen);
             }
 
             FromStartOfViewToCursor => {
                 let range = 0..(col + 1).min(self.width);
+                self.occlude_images(row_index, range.clone());
                 self[row_index].clear(range, pen);
+                self.occlude_image_rows(0..row_index);
                 self.clear(0..row_index, pen);
             }
 
             WholeView => {
+                self.images.clear();
                 self.clear(0..self.height, pen);
             }
 
             FromCursorToEndOfRow => {
                 let range = col..self.width;
                 let row = &mut self[row_index];
-                row.clear(range, pen);
+                row.clear(range.clone(), pen);
                 row.set_wraps_to_next(false);
+                self.occlude_images(row_index, range);
             }
 
             FromStartOfRowToCursor => {
                 let range = 0..(col + 1).min(self.width);
+                self.occlude_images(row_index, range.clone());
                 self[row_index].clear(range, pen);
             }
 
             WholeRow => {
                 let range = 0..self.width;
                 let row = &mut self[row_index];
-                row.clear(range, pen);
+                row.clear(range.clone(), pen);
                 row.set_wraps_to_next(false);
+                self.occlude_images(row_index, range);
             }
         }
     }
@@ -222,6 +277,16 @@ impl Buffer {
     // Callers decide whether the old bottom row continues into the newly exposed row.
     fn scroll_up_preserving_bottom_wrap(&mut self, range: Range<usize>, mut n: usize, pen: &Pen) {
         n = n.min(range.end - range.start);
+        self.images.retain_mut(|image| {
+            if !range.contains(&image.row) {
+                return true;
+            }
+            if image.row - range.start < n {
+                return false;
+            }
+            image.row -= n;
+            true
+        });
 
         if range.start == 0 {
             if range.end == self.height {
@@ -278,6 +343,16 @@ impl Buffer {
     pub fn scroll_down(&mut self, range: Range<usize>, mut n: usize, pen: &Pen) {
         let (start, end) = (range.start, range.end);
         n = n.min(end - start);
+        self.images.retain_mut(|image| {
+            if !range.contains(&image.row) {
+                return true;
+            }
+            if end - image.row <= n {
+                return false;
+            }
+            image.row += n;
+            true
+        });
         self.visible_rows_mut(range).rotate_right(n);
         self.clear(start..start + n, pen);
 
@@ -300,6 +375,10 @@ impl Buffer {
 
         let old_cols = self.width;
         let mut old_rows = self.height;
+
+        if new_cols != old_cols || new_rows != old_rows {
+            self.images.clear();
+        }
 
         let mut saved_absolute =
             saved.map(|(col, row_index)| (col, self.view_offset() + row_index));
@@ -476,6 +555,7 @@ impl Buffer {
         );
         // Row equality excludes tracking registrations and allocation layout.
         assert_eq!(self.rows, other.rows);
+        assert_eq!(self.images, other.images);
     }
 
     #[cfg(test)]

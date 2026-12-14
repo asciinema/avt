@@ -30,6 +30,7 @@ pub struct Parser {
     intermediate: Option<char>,
     osc_buffer: String,
     dcs: dcs::Handler,
+    kitty_apc: Option<String>,
 }
 
 /// A state-machine phase of [`Parser`], excluding buffered sequence data.
@@ -89,6 +90,10 @@ pub enum Function<'a> {
     Decrc,
     /// DEC Restore Presentation State; see [`CursorPresentation`].
     Decrsps(CursorPresentation),
+    /// A Sixel DCS payload, without its introducer or terminator.
+    Sixel(String),
+    /// A Kitty Graphics APC command, excluding the `G` prefix.
+    KittyGraphics(String),
     /// DEC Reset Mode.
     Decrst(DecModes),
     /// DEC Save Cursor.
@@ -184,6 +189,8 @@ impl Function<'_> {
             Self::Dch(n) => Function::Dch(n),
             Self::Decaln => Function::Decaln,
             Self::Decrc => Function::Decrc,
+            Self::Sixel(data) => Function::Sixel(data),
+            Self::KittyGraphics(data) => Function::KittyGraphics(data),
             Self::Decrsps(presentation) => Function::Decrsps(presentation),
             Self::Decrst(modes) => Function::Decrst(modes),
             Self::Decsc => Function::Decsc,
@@ -790,6 +797,48 @@ impl Parser {
     ) -> Option<Function<'static>> {
         use ParserState::*;
 
+        if self.state == Escape {
+            if let Some(command) = self.kitty_apc.take() {
+                if input == '\\' {
+                    self.state = Ground;
+                    return kitty_function(command);
+                }
+            }
+
+            if let Some(function) = self.dcs.finish_sixel_escape(input) {
+                self.state = Ground;
+                return Some(function);
+            }
+        }
+
+        if self.state == SosPmApcString {
+            if let Some(command) = &mut self.kitty_apc {
+                match input {
+                    '\x1b' => {
+                        self.state = Escape;
+                        self.clear();
+                        return None;
+                    }
+                    '\u{9c}' => {
+                        self.state = Ground;
+                        return self.kitty_apc.take().and_then(kitty_function);
+                    }
+                    '\x18' | '\x1a' | '\u{80}'..='\u{9f}' => self.kitty_apc = None,
+                    _ => {
+                        if (command.is_empty() && input != 'G')
+                            || !input.is_ascii_graphic()
+                            || command.len() >= crate::kitty::MAX_APC_BYTES
+                        {
+                            self.kitty_apc = None;
+                        } else {
+                            command.push(input);
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+
         // DCS framing is independent of the selected command's payload syntax.
         if self.state == DcsPassthrough {
             match input {
@@ -995,11 +1044,16 @@ impl Parser {
                 return self.execute(input);
             }
 
-            (Escape, '\u{58}') | (Escape, '\u{5e}') | (Escape, '\u{5f}') => {
+            (Escape, '_') | (_, '\u{9f}') => {
+                self.state = SosPmApcString;
+                self.kitty_apc = Some(String::new());
+            }
+
+            (Escape, '\u{58}') | (Escape, '\u{5e}') => {
                 self.state = SosPmApcString;
             }
 
-            (_, '\u{98}') | (_, '\u{9e}') | (_, '\u{9f}') => {
+            (_, '\u{98}') | (_, '\u{9e}') => {
                 self.state = SosPmApcString;
             }
 
@@ -1327,6 +1381,11 @@ impl Parser {
             Ground => {}
 
             Escape => {
+                self.dcs.dump_pending_sixel(&mut seq);
+                if let Some(command) = &self.kitty_apc {
+                    seq.push('\u{9f}');
+                    seq.push_str(command);
+                }
                 seq.push('\u{1b}');
             }
 
@@ -1405,7 +1464,12 @@ impl Parser {
             }
 
             SosPmApcString => {
-                seq.push('\u{98}');
+                if let Some(command) = &self.kitty_apc {
+                    seq.push('\u{9f}');
+                    seq.push_str(command);
+                } else {
+                    seq.push('\u{98}');
+                }
             }
         }
 
@@ -1418,6 +1482,7 @@ impl Parser {
 
         assert_eq!(self.state, other.state);
         assert_eq!(self.dcs, other.dcs);
+        assert_eq!(self.kitty_apc, other.kitty_apc);
 
         // Supported CSI intermediate sequences do not use collected parameters.
         if matches!(self.state, CsiParam | DcsParam | DcsIntermediate) {
@@ -1442,6 +1507,14 @@ impl Parser {
             assert_eq!(self.osc_buffer, other.osc_buffer);
         }
     }
+}
+
+fn kitty_function(mut command: String) -> Option<Function<'static>> {
+    if !command.starts_with('G') || command.len() == 1 {
+        return None;
+    }
+    command.remove(0);
+    Some(Function::KittyGraphics(command))
 }
 
 pub(crate) fn encode(funs: &[Function<'_>]) -> String {
@@ -1503,6 +1576,16 @@ fn encode_function(seq: &mut String, fun: &Function<'_>) {
         Decaln => push_esc(seq, Some('#'), '8'),
         Decrc => push_esc(seq, None, '8'),
 
+        KittyGraphics(data) => {
+            seq.push_str("\u{9f}G");
+            seq.push_str(data);
+            seq.push('\u{9c}');
+        }
+        Sixel(data) => {
+            seq.push_str("\u{90}q");
+            seq.push_str(data);
+            seq.push('\u{9c}');
+        }
         Decrsps(presentation) => {
             let flags = char::from(
                 0x40 | u8::from(presentation.origin_mode)
@@ -3309,8 +3392,8 @@ mod tests {
             (
                 "\x1bP",
                 ParserState::DcsEntry,
-                "qignored\x1b\\X",
-                vec![print('X')],
+                "q~\x1b\\X",
+                vec![Sixel("~".into()), print('X')],
             ),
             (
                 "\x1bP ",
@@ -3321,8 +3404,8 @@ mod tests {
             (
                 "\x1bP1;2",
                 ParserState::DcsParam,
-                "qignored\x1b\\X",
-                vec![print('X')],
+                "q~\x1b\\X",
+                vec![Sixel("~".into()), print('X')],
             ),
             (
                 "\x1bPz",

@@ -117,6 +117,99 @@ avt is still pre-1.0. The API is settling, but breaking changes remain
 possible. See the [migration guide](MIGRATING.md) if you're migrating from an
 earlier version.
 
+### Sixel graphics
+
+Sixel sequences add raster images to the screen at the cursor. A renderer can
+read the active screen's images in paint order through `Terminal::images()`
+or query a particular screen through `Screen::images()`.
+
+Set the renderer's cell dimensions before feeding Sixel data so the terminal
+can track which image cells later text or erases cover:
+
+```rust
+use avt::Terminal;
+
+fn main() -> Result<(), avt::InvalidSize> {
+    let mut terminal = Terminal::new(80, 24)?;
+    terminal.set_cell_size(8, 16);
+    terminal.feed("\x1bPq#0;2;100;0;0@\x1b\\");
+
+    let image = &terminal.images()[0];
+    assert_eq!((image.col, image.row), (0, 0));
+    assert_eq!((image.width(), image.height()), (1, 6));
+    assert_eq!(image.pixels()[0].a, 255);
+    assert_eq!(image.pixels()[1].a, 0);
+    Ok(())
+}
+```
+
+Use the zero-based cell anchor to position each image over the text grid. Clip
+to the viewport, alpha-composite the row-major RGBA pixels, and skip footprint
+cells marked by `Image::is_occluded()`. Without a cell size, images still
+expose their anchor and pixels, and their occlusion mask is empty. Image
+placement reports repaint rows through `DirtyRows`.
+
+Images belong to their screen and scroll with their anchor. An image is
+dropped when its anchor scrolls out of the scroll region. A full-screen
+erase, terminal resize, or reset clears the affected images.
+`Terminal::dump()` omits placed images.
+
+### Kitty Graphics
+
+avt replays direct Kitty Graphics uploads. It accepts Base64-encoded RGB,
+RGBA, and PNG, including chunked uploads and zlib compression. Uploads can
+be displayed immediately or stored by image ID or number for later placement.
+Delete commands can remove placements while retaining their rasters, or
+release rasters when no placement still uses them. With a stored image ID,
+`a=d,d=i,i=7,p=2` removes placement 2 and keeps the raster available for
+`a=p,i=7`. The uppercase selector `d=I` releases the raster once its last
+placement is removed. Finishing a chunked upload with `a=t` stores the
+raster and leaves the visible frame unchanged.
+
+```rust
+use avt::Terminal;
+
+fn main() -> Result<(), avt::InvalidSize> {
+    let mut terminal = Terminal::new(80, 24)?;
+    terminal.set_cell_size(8, 16);
+    terminal.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1;/wAAgA==\x1b\\");
+
+    let image = &terminal.images()[0];
+    assert_eq!(image.kitty().unwrap().source, (0, 0, 1, 1));
+    assert_eq!(image.pixels()[0].a, 128);
+    Ok(())
+}
+```
+
+Use `Image::kitty()` to read the crop rectangle, pixel offsets, requested
+cell dimensions, and stacking order. Sample the source rectangle from the
+shared RGBA raster, preserve its aspect ratio when scaling, and clip to
+the viewport. Draw placements with negative z-index below text and
+nonnegative placements above it. Kitty placements use stacking order for
+text overlap. The Sixel occlusion mask applies to Sixel images. The crop
+rectangle is measured in source pixels, the offsets in pixels within the
+anchor cell, and the requested extent in destination cells. A zero extent
+on an axis asks the renderer to size that axis automatically.
+
+The Swash and resvg backends in [agg](https://github.com/asciinema/agg) were
+validated locally against this API. Decoded GIF frames verified cropping,
+scaling, offsets, alpha blending, stacking, scrolling, and deletion. The
+Sixel and graphics-free fixtures produced identical output before and
+after enabling Kitty support.
+
+Pass the cell pixel size before replay so the terminal can calculate the
+placement footprint for cursor movement and cell-based deletion. Images
+scroll with their screen, and a placement leaves the visible state when its
+anchor scrolls out of the region. Full-screen erase and resize clear visible
+placements. Kitty uploads and completed placements are omitted from dumps.
+
+`Observer::reply()` can forward Kitty acknowledgements and query responses
+to a live application. The default observer discards them for replay. The
+implementation covers static, cursor-anchored, in-band images. File and
+shared-memory transfers, indexed-color uploads, animation, Unicode
+placeholders, and relative placements are outside this implementation.
+See the [Kitty Graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
+
 ### Examples
 
 Run an example with `cargo run --example NAME`:
